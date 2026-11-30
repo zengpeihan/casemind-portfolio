@@ -1,0 +1,23 @@
+# Local case corpus can be hundreds of MB and may contain licensed or user-provided texts.
+data/cases.json
+data/*.jsonl
+data/imports/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Python / editor / OS files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
+
+# Runtime artifacts
+*.log
+*.pid

@@ -1,0 +1,8 @@
+{
+  "name": "casemind",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first legal case search and analysis starter",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
