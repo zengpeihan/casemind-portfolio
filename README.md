@@ -12,6 +12,19 @@ node server.js
 
 浏览器打开 <http://127.0.0.1:4173>。可用 `PORT` 环境变量更换端口。Python/FastAPI 原型保留在 `main.py`，Node 服务 `server.js` 是当前功能完整的本地运行入口。
 
+## 部署到 Render（公开访问）
+
+可将此仓库连接到 Render 创建 Node.js Web Service：
+
+- Build Command：留空（项目没有 npm 依赖）
+- Start Command：`npm start`
+- Health Check Path：`/api/health`
+- Node 版本：18 或更高
+
+部署完成后，Render 会提供一个 `https://...onrender.com` 公网地址。服务器监听 `0.0.0.0` 和平台提供的 `PORT` 环境变量。
+
+**数据保存提醒：**案例库写入 `data/cases.json`。Render 免费实例的本地文件不适合作为持久存储，实例重启或重新部署后导入的数据可能丢失。当前版本没有配置持久磁盘或外部数据库；重要数据请保留本地备份。首次部署可先验证网站能打开，再决定是否配置持久化存储。
+
 ## 导入数据
 
 页面“导入案例”区支持多选 CSV/JSON。也可使用内置导入器从公开基准数据源导入指导案例、公报案例、LeCaRD 和 CAIL2019-SCM。导入器需要本机可访问对应数据源。
