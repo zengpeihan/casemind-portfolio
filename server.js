@@ -103,4 +103,4 @@ const server = http.createServer((req,res)=>{
  if(req.method==='GET' && u.pathname==='/api/report') { const q=u.searchParams.get('q')||'';return send(res,200,htmlReport(search(q),q),'text/html; charset=utf-8'); }
  const name=u.pathname==='/'?'index.html':u.pathname.slice(1); const file=path.resolve(ROOT,'public',name); if(!file.startsWith(path.join(ROOT,'public')+path.sep)) return send(res,403,{error:'forbidden'}); fs.readFile(file,(e,b)=>{if(e)return send(res,404,{error:'not found'});send(res,200,b,name.endsWith('.css')?'text/css; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8');});
 });
-server.listen(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));
+server.listen(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));
