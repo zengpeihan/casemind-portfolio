@@ -1,0 +1,9 @@
+.git
+.github
+node_modules
+.env
+.env.*
+data/cases.json
+data/*.jsonl
+data/imports/
+*.log
