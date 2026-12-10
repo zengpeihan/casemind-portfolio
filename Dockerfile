@@ -4,6 +4,7 @@ WORKDIR /app
 
 COPY package.json ./
 COPY server.js ./
+COPY lib ./lib
 COPY public ./public
 COPY data/example-cases.json ./data/example-cases.json
 

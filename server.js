@@ -3,58 +3,95 @@ const fs = require('node:fs');
 const zlib = require('node:zlib');
 const path = require('node:path');
 const { URL } = require('node:url');
+const { createJsonCaseStore } = require('./lib/case-store');
+const { searchCases } = require('./lib/case-search');
+const { createDeepSeekClient, createRateLimiter, rankCasesLocally } = require('./lib/ai-provider');
 
 const ROOT = __dirname;
 const DATA = path.join(ROOT, 'data', 'cases.json');
 const PORT = Number(process.env.PORT || 4173);
 fs.mkdirSync(path.dirname(DATA), { recursive: true });
 if (!fs.existsSync(DATA)) fs.writeFileSync(DATA, '[]\n', 'utf8');
-const readCases = () => JSON.parse(fs.readFileSync(DATA, 'utf8'));
-const writeCases = rows => fs.writeFileSync(DATA, JSON.stringify(rows, null, 2) + '\n', 'utf8');
+const caseStore = createJsonCaseStore(DATA);
+const readCases = () => caseStore.list();
+const writeCases = rows => caseStore.replace(rows);
 const send = (res, code, body, type='application/json; charset=utf-8') => { res.writeHead(code, {'Content-Type':type,'X-Content-Type-Options':'nosniff'}); res.end(type.startsWith('application/json') ? JSON.stringify(body) : body); };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fields = ['caseName','caseNumber','court','date','cause','caseType','facts','focus','reasoning','result','law','source'];
+const PKULAW_MCP_URL='https://apim-gateway.pkulaw.com/mcp-case';
+const pkulawPageSessions=new Map();
+const allowModelRequest=createRateLimiter({limit:8,windowMs:60*60*1000});
+const deepseek=()=>createDeepSeekClient({apiKey:process.env.DEEPSEEK_API_KEY,model:process.env.DEEPSEEK_MODEL||'deepseek-flash'});
+async function pkulawRpc(body, token, sessionId, protocolVersion) {
+ const headers={'Authorization':`Bearer ${token}`,'Content-Type':'application/json','Accept':'application/json, text/event-stream'};
+ if(sessionId)headers['Mcp-Session-Id']=sessionId;
+ if(protocolVersion)headers['MCP-Protocol-Version']=protocolVersion;
+ const r=await fetch(PKULAW_MCP_URL,{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
+ const sid=r.headers.get('mcp-session-id')||sessionId;
+ const raw=await r.text(); if(!r.ok){const detail=raw.trim().split(token).join('[redacted]').replace(/\s+/g,' ').slice(0,300);throw new Error(`北大法宝返回 HTTP ${r.status}${detail?`: ${detail}`:''}`);}
+ if(!raw.trim())return {result:null,sessionId:sid};
+ if(r.headers.get('content-type')?.includes('text/event-stream')){
+  const data=raw.split(/\r?\n/).filter(x=>x.startsWith('data:')).map(x=>x.slice(5).trim()).filter(Boolean).at(-1);
+  return {result:data?JSON.parse(data):null,sessionId:sid};
+ }
+ return {result:JSON.parse(raw),sessionId:sid};
+}
 function parseCsv(text) {
   const rows=[]; let row=[], cell='', quoted=false;
   for(let i=0;i<text.length;i++){const ch=text[i];if(quoted){if(ch==='"'&&text[i+1]==='"'){cell+='"';i++;}else if(ch==='"')quoted=false;else cell+=ch;}else if(ch==='"')quoted=true;else if(ch===','){row.push(cell);cell='';}else if(ch==='\n'){row.push(cell.replace(/\r$/,''));if(row.some(Boolean))rows.push(row);row=[];cell='';}else cell+=ch;}
   row.push(cell.replace(/\r$/,''));if(row.some(Boolean))rows.push(row);if(rows.length<2)throw new Error('CSV 没有数据行');
   const headers=rows.shift().map(x=>x.trim().replace(/^\ufeff/,''));return rows.map(values=>Object.fromEntries(headers.map((h,i)=>[h,values[i]||''])));
 }
-const STOP = new Set(['案件','本案','法院','原告','被告','诉称','辩称','认为','应当','可以','相关','进行','以及','由于','因此','其中','对于','根据','法律','规定','纠纷','责任','请求','事实','裁判','判决','理由']);
-const tokenize = s => {
- const text=String(s||'').toLowerCase();const out=[];
- for(const part of text.match(/[\p{Script=Han}]+|[a-z0-9]+/gu)||[]){
-  if(/^[\p{Script=Han}]+$/u.test(part)){if(part.length===1)out.push(part);else for(let i=0;i<part.length-1;i++){const t=part.slice(i,i+2);if(!STOP.has(t))out.push(t);}}
-  else if(part.length>1)out.push(part);
- }
- return out;
-};
 function zipJsonEntries(buffer){
  const out=[];let eocd=-1;for(let i=buffer.length-22;i>=Math.max(0,buffer.length-65558);i--)if(buffer.readUInt32LE(i)===0x06054b50){eocd=i;break;}if(eocd<0)throw new Error('数据包不是有效 ZIP');
  const count=buffer.readUInt16LE(eocd+10),start=buffer.readUInt32LE(eocd+16);let p=start;
  for(let i=0;i<count;i++){if(buffer.readUInt32LE(p)!==0x02014b50)break;const method=buffer.readUInt16LE(p+10),size=buffer.readUInt32LE(p+20),nl=buffer.readUInt16LE(p+28),el=buffer.readUInt16LE(p+30),cl=buffer.readUInt16LE(p+32),off=buffer.readUInt32LE(p+42),name=buffer.toString('utf8',p+46,p+46+nl);p+=46+nl+el+cl;if(!/\.(json|jsonl|txt)$/i.test(name))continue;if(buffer.readUInt32LE(off)!==0x04034b50)continue;const lnl=buffer.readUInt16LE(off+26),lel=buffer.readUInt16LE(off+28),data=buffer.subarray(off+30+lnl+lel,off+30+lnl+lel+size);let raw;if(method===0)raw=data;else if(method===8)raw=zlib.inflateRawSync(data);else continue;const txt=raw.toString('utf8');try{const val=JSON.parse(txt);if(Array.isArray(val))out.push(...val);else out.push(val);}catch{for(const line of txt.split(/\r?\n/)){try{if(line.trim())out.push(JSON.parse(line));}catch{}}}}
  return out;
 }
-function search(q, f={}) {
-  const cases=readCases(),terms=[...new Set(tokenize(q))].slice(0,80);
-  const docs=cases.map(c=>({c,fields:[c.caseName,c.cause,c.facts,c.focus,c.reasoning,c.result].map(x=>String(x||'').toLowerCase())}));
-  const idf=new Map(terms.map(t=>[t,Math.log(1+docs.length/(1+docs.filter(d=>d.fields.some(x=>x.includes(t))).length))]));
-  return docs.map(({c,fields})=>{
-   const matched=terms.filter(t=>fields.some(x=>x.includes(t)));let raw=0,total=0;
-   const weights=[5,4,2.5,3,1,0.7];
-   terms.forEach(t=>{const w=idf.get(t)||0.1;total+=w*weights.reduce((a,b)=>a+b,0);const strength=fields.reduce((sum,v,i)=>sum+(v.includes(t)?weights[i]:0),0);raw+=w*strength;});
-   const exact=String(q||'').trim().length>1&&fields.slice(0,4).some(v=>v.includes(String(q).trim().toLowerCase()));
-   const score=terms.length?Math.round(Math.min(100,100*raw/Math.max(total,1)+(exact?18:0))):0;
-   return {...c,score,matched:matched.slice(0,8)};
-  }).filter(c=>(!terms.length||c.score>=8)&&(!f.cause||c.cause===f.cause)&&(!f.caseType||c.caseType===f.caseType)&&(!f.year||String(c.date||'').startsWith(f.year))&&(!f.court||c.court===f.court))
-   .sort((a,b)=>b.score-a.score||String(b.date).localeCompare(String(a.date)));
-}
 function htmlReport(rows, query) {
  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CaseMind 检索报告</title><style>body{font:16px/1.7 system-ui;max-width:900px;margin:40px auto;color:#202b27}h1,h2{color:#174b3b}.item{border-top:1px solid #ccd5cf;padding:16px 0}.muted{color:#63716a}</style><h1>CaseMind 案例检索报告</h1><p>检索内容：${esc(query)}</p><p class="muted">报告根据本地案例库生成，AI分析不构成法律意见；请核对原文与来源。</p><p>命中案例：${rows.length}</p>${rows.map(c=>`<section class="item"><h2>${esc(c.caseName)} <small>${esc(c.caseNumber)}</small></h2><p>${esc(c.court)} · ${esc(c.date)} · ${esc(c.cause)} · 相关度 ${c.score}%</p><p><b>事实</b>：${esc(c.facts)}</p><p><b>争议焦点</b>：${esc(c.focus)}</p><p><b>裁判理由</b>：${esc(c.reasoning)}</p><p><b>裁判结果</b>：${esc(c.result)}</p><p><b>法律依据</b>：${esc(c.law)}</p><p><b>来源</b>：${esc(c.source)}</p></section>`).join('')}</html>`;
 }
 const server = http.createServer((req,res)=>{
  const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
- if(req.method==='GET' && u.pathname==='/api/health') return send(res,200,{ok:true,storage:'json',modelConfigured:Boolean(process.env.LLM_API_URL && process.env.LLM_API_KEY)});
+ const allowedOrigins=(process.env.CASEMIND_ALLOWED_ORIGINS||'').split(',').map(x=>x.trim()).filter(Boolean);
+ const origin=req.headers.origin;
+ if(origin&&allowedOrigins.includes(origin)){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Headers','Content-Type');res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');}
+ if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
+ if(req.method==='GET' && u.pathname==='/api/health') return send(res,200,{ok:true,storage:'json',modelConfigured:Boolean(process.env.DEEPSEEK_API_KEY)});
+ if(req.method==='POST' && (u.pathname==='/api/ai/parse-incident'||u.pathname==='/api/ai/rank-cases')) {
+  if(!process.env.DEEPSEEK_API_KEY)return send(res,503,{error:'AI 功能尚未配置。请由有权限的账号管理者在服务端设置 DEEPSEEK_API_KEY。'});
+  const caller=req.socket.remoteAddress||'unknown';
+  if(!allowModelRequest(caller))return send(res,429,{error:'模型调用次数已达当前限制，请稍后再试。'});
+  let raw='';req.on('data',chunk=>{raw+=chunk;if(raw.length>450000)req.destroy()});
+  req.on('end',async()=>{try{
+   const body=JSON.parse(raw||'{}'),client=deepseek();
+   if(u.pathname==='/api/ai/parse-incident')return send(res,200,{ok:true,provider:'DeepSeek',analysis:await client.parseIncident(body.description)});
+   try{return send(res,200,{ok:true,provider:'DeepSeek',cases:await client.rankCases(body.query,body.candidates)});}
+   catch(error){if(!String(error.message).includes('达到长度上限并被截断'))throw error;return send(res,200,{ok:true,provider:'本地关键词排序（DeepSeek 回复被截断）',fallback:true,cases:rankCasesLocally(body.query,body.candidates||[])});}
+  }catch(error){send(res,502,{error:`AI 请求失败：${error.message}`});}});return;
+ }
+ if(req.method==='POST' && u.pathname==='/api/pkulaw/cases') {
+  let raw='';req.on('data',d=>{raw+=d;if(raw.length>12000)req.destroy()});req.on('end',async()=>{try{
+   const token=process.env.PKULAW_ACCESS_TOKEN;if(!token)return send(res,503,{error:'在线案例检索尚未配置。请在后端环境变量中设置 PKULAW_ACCESS_TOKEN。'});
+   const body=JSON.parse(raw||'{}'),query=String(body.query||'').trim();if(query.length<2)return send(res,400,{error:'请输入至少 2 个字的案例关键词或案情。'});
+   if(query.length>40)return send(res,400,{error:`北大法宝关键词检索最多支持 40 个字符，当前 ${query.length} 个。请提炼成案由或争议焦点关键词后重试。`});
+   const year=Number(body.year);if(!Number.isInteger(year)||year<1900||year>2100)return send(res,400,{error:'请提供有效的审结年份。'});
+   let pageSession=typeof body.pageSession==='string'?pkulawPageSessions.get(body.pageSession):null;
+   if(pageSession&&(pageSession.expires<Date.now()||pageSession.query!==query)){pkulawPageSessions.delete(body.pageSession);pageSession=null;}
+   if(body.pageSession&&!pageSession)return send(res,410,{error:'检索分页已过期，请重新搜索。'});
+   if(!pageSession){const init=await pkulawRpc({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'CaseMind',version:'1.0.0'}}},token);
+    if(init.result?.error)throw new Error(init.result.error.message||'MCP 初始化失败');
+    const sid=init.sessionId,protocolVersion=init.result?.result?.protocolVersion||'2025-03-26';
+    await pkulawRpc({jsonrpc:'2.0',method:'notifications/initialized',params:{}},token,sid,protocolVersion);
+    const key=require('node:crypto').randomUUID();pageSession={query,sessionId:sid,protocolVersion,nextId:2,expires:Date.now()+15*60*1000};pkulawPageSessions.set(key,pageSession);body.pageSession=key;
+   }
+   const args={fulltext:query,page_size:50,start_last_instance_date:`${year}-01-01`,end_last_instance_date:`${year}-12-31`};
+   const call=await pkulawRpc({jsonrpc:'2.0',id:pageSession.nextId++,method:'tools/call',params:{name:'search_cases_by_keyword',arguments:args}},token,pageSession.sessionId,pageSession.protocolVersion);
+   if(call.result?.error)throw new Error(call.result.error.message||'案例检索失败');
+   const result=call.result?.result??call.result;
+   if(result?.isError)throw new Error((result.content||[]).map(x=>x.text||'').join('\n')||'法宝检索失败');
+   pageSession.expires=Date.now()+15*60*1000;send(res,200,{ok:true,source:'北大法宝 MCP',result,pageSession:body.pageSession,year});
+  }catch(e){send(res,502,{error:`在线检索失败：${e.message}`});}});return;
+ }
  if(req.method==='POST' && u.pathname==='/api/import-guiding-cases') {
   (async()=>{try{
    const current=readCases(),known=new Set(current.map(c=>c.id));let imported=[];
@@ -90,17 +127,25 @@ const server = http.createServer((req,res)=>{
    writeCases([...current,...added]);send(res,200,{imported:added.length,total:readCases().length,source:'CAIL2019-SCM'});
   }catch(e){send(res,502,{error:`CAIL2019 导入失败：${e.message}`});}})();return;
  }
- if(req.method==='GET' && u.pathname==='/api/cases') return send(res,200,search(u.searchParams.get('q')||'',Object.fromEntries(['cause','caseType','year','court'].map(k=>[k,u.searchParams.get(k)]))));
+ if(req.method==='GET' && u.pathname==='/api/cases') {
+  const filters=Object.fromEntries(['cause','caseType','courtLevel','year','court','sort'].map(k=>[k,u.searchParams.get(k)||'']));
+  const rows=searchCases(readCases(),u.searchParams.get('q')||'',filters);
+  const pageSize=Math.max(1,Math.min(100,Number.parseInt(u.searchParams.get('pageSize')||'12',10)||12));
+  const pageCount=Math.ceil(rows.length/pageSize),requestedPage=Math.max(1,Number.parseInt(u.searchParams.get('page')||'1',10)||1);
+  const page=pageCount?Math.min(requestedPage,pageCount):1;
+  const start=(page-1)*pageSize;
+  return send(res,200,{items:rows.slice(start,start+pageSize),total:rows.length,page,pageSize,pageCount});
+ }
  if(req.method==='POST' && u.pathname==='/api/import') {
-  let raw=''; req.on('data',d=>{raw+=d;if(raw.length>5_000_000) req.destroy()}); req.on('end',()=>{try { const input=JSON.parse(raw); const rows=Array.isArray(input)?input:input.cases; if(!Array.isArray(rows)) throw new Error('JSON 须为案例数组或 {"cases":[]}'); const known=new Set(readCases().map(c=>c.id)); const clean=rows.map((c,i)=>{const r={}; for(const k of fields) r[k]=String(c[k]??''); r.id=String(c.id||c.caseNumber||`case-${Date.now()}-${i}`); r.origin=c.origin==='模拟数据'?'模拟数据':(r.source?'已提供来源，待核验':'来源缺失'); if(!r.caseName) throw new Error(`第 ${i+1} 条案例缺少 caseName`); return r;}); const added=clean.filter(c=>!known.has(c.id)); writeCases([...readCases(),...added]); send(res,200,{imported:added.length,total:readCases().length}); }catch(e){send(res,400,{error:e.message});}}); return;
+  let raw=''; req.on('data',d=>{raw+=d;if(raw.length>5_000_000) req.destroy()}); req.on('end',()=>{try { const input=JSON.parse(raw); const rows=Array.isArray(input)?input:input.cases; if(!Array.isArray(rows)) throw new Error('JSON 须为案例数组或 {"cases":[]}'); send(res,200,caseStore.import(rows)); }catch(e){send(res,400,{error:e.message});}}); return;
  }
  if(req.method==='POST' && u.pathname==='/api/import-csv') {
-  let raw=''; req.on('data',d=>{raw+=d;if(raw.length>5_000_000)req.destroy()}); req.on('end',()=>{try{const rows=parseCsv(raw);const known=new Set(readCases().map(c=>c.id));const clean=rows.map((c,i)=>{const r={};for(const k of fields)r[k]=String(c[k]||'');if(!r.caseName)throw new Error(`第 ${i+1} 条案例缺少 caseName`);r.id=String(c.id||c.caseNumber||`case-${Date.now()}-${i}`);r.origin=r.source?'已提供来源，待核验':'来源缺失';return r;});const added=clean.filter(c=>!known.has(c.id));writeCases([...readCases(),...added]);send(res,200,{imported:added.length,total:readCases().length});}catch(e){send(res,400,{error:e.message});}});return;
+  let raw=''; req.on('data',d=>{raw+=d;if(raw.length>5_000_000)req.destroy()}); req.on('end',()=>{try{const rows=parseCsv(raw);send(res,200,caseStore.import(rows));}catch(e){send(res,400,{error:e.message});}});return;
  }
  if(req.method==='POST' && u.pathname==='/api/analyze' || req.method==='POST' && u.pathname==='/api/compare') {
   let raw=''; req.on('data',d=>raw+=d); req.on('end',()=>{try {const body=JSON.parse(raw);const ids=body.ids||[body.id];const rows=readCases().filter(c=>ids.includes(c.id));if(!rows.length) return send(res,404,{error:'未找到案例'});send(res,200,{mode:'source-grounded-extract',notice:'当前为基于导入字段的确定性整理，未调用或伪装大语言模型。以下内容请以原文为准。',cases:rows.map(c=>({id:c.id,caseName:c.caseName,caseNumber:c.caseNumber,court:c.court,date:c.date,cause:c.cause,facts:c.facts,focus:c.focus,reasoning:c.reasoning,result:c.result,law:c.law,source:c.source,origin:c.origin}))});}catch(e){send(res,400,{error:'无效 JSON'});}});return;
  }
- if(req.method==='GET' && u.pathname==='/api/report') { const q=u.searchParams.get('q')||'';return send(res,200,htmlReport(search(q),q),'text/html; charset=utf-8'); }
+ if(req.method==='GET' && u.pathname==='/api/report') { const q=u.searchParams.get('q')||'';return send(res,200,htmlReport(searchCases(readCases(),q),q),'text/html; charset=utf-8'); }
  const name=u.pathname==='/'?'index.html':u.pathname.slice(1); const file=path.resolve(ROOT,'public',name); if(!file.startsWith(path.join(ROOT,'public')+path.sep)) return send(res,403,{error:'forbidden'}); fs.readFile(file,(e,b)=>{if(e)return send(res,404,{error:'not found'});send(res,200,b,name.endsWith('.css')?'text/css; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8');});
 });
-server.listen(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));
+server.listen(PORT, '0.0.0.0', () => console.log(`CaseMind ready on port ${PORT}`));
